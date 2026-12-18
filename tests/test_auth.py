@@ -1,6 +1,11 @@
 import logging
+import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+
+import requests
 
 from cas_auth import AuthObserver, AuthenticationError, CredentialsRejected, InteractionRequired, initial_platform_tokens, load_browser_state, read_new_platform_token, school_state
 import sport_bot
@@ -135,6 +140,12 @@ class StateTests(unittest.TestCase):
 
 class ExecutionTests(unittest.TestCase):
     def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.summary = Path(directory.name) / "summary.md"
+        env = patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.summary))
+        env.start()
+        self.addCleanup(env.stop)
         self.config = patch.multiple(sport_bot.Config, TOKEN='', USER='example_student', PASSWORD='example_password', SEND_EMAIL=False)
         self.config.start()
         self.addCleanup(self.config.stop)
@@ -157,7 +168,7 @@ class ExecutionTests(unittest.TestCase):
         report.assert_called_once_with()
 
     @patch('sport_bot.time.sleep')
-    @patch('sport_bot.sign_operation', return_value=False)
+    @patch('sport_bot.sign_operation', return_value=sport_bot.SignResult.FAILED)
     @patch('sport_bot.authenticate', return_value='example_token')
     def test_failed_signin_cannot_trigger_signout(self, auth, operation, sleep):
         self.assertEqual(sport_bot.run(), 1)
@@ -165,12 +176,78 @@ class ExecutionTests(unittest.TestCase):
         sleep.assert_not_called()
 
     @patch('sport_bot.time.sleep')
-    @patch('sport_bot.sign_operation', side_effect=[True, True])
+    @patch('sport_bot.sign_operation', return_value=sport_bot.SignResult.SUCCESS)
     @patch('sport_bot.authenticate', return_value='example_token')
     def test_successful_run_preserves_the_wait(self, auth, operation, sleep):
         self.assertEqual(sport_bot.run(), 0)
         self.assertEqual(operation.call_count, 2)
         sleep.assert_called_once_with(31 * 60)
+        self.assertIn("签退成功", self.summary.read_text(encoding="utf-8"))
+
+    @patch.object(sport_bot.Config, 'SEND_EMAIL', True)
+    @patch('sport_bot.send_email')
+    @patch('sport_bot.time.sleep')
+    @patch('sport_bot.requests.post')
+    @patch('sport_bot.authenticate', return_value='example_token')
+    def test_existing_credit_skips_wait_signout_and_failure_email(self, auth, post, sleep, email):
+        post.return_value.status_code = 200
+        post.return_value.json.return_value = {
+            'success': False, 'msg': '你今天已经获得了锻炼积分，请明天继续',
+        }
+        self.assertEqual(sport_bot.run(), 0)
+        post.assert_called_once()
+        self.assertTrue(post.call_args.args[0].endswith('/signRun'))
+        sleep.assert_not_called()
+        email.assert_not_called()
+        self.assertIn('未新增签到', self.summary.read_text(encoding='utf-8'))
+
+    @patch('sport_bot.time.sleep')
+    @patch('sport_bot.requests.post')
+    @patch('sport_bot.authenticate', return_value='example_token')
+    def test_other_rejections_still_fail(self, auth, post, sleep):
+        post.return_value.status_code = 200
+        for payload in [
+            {'success': False, 'msg': '今天已经签到，请先签退'},
+            {'success': False, 'msg': '未获得锻炼积分，请明天继续'},
+            {'code': 403, 'success': True, 'msg': sport_bot.ALREADY_CREDITED_MESSAGE},
+            {'code': '401', 'msg': sport_bot.ALREADY_CREDITED_MESSAGE},
+        ]:
+            with self.subTest(payload=payload):
+                post.reset_mock()
+                post.return_value.json.return_value = payload
+                self.assertEqual(sport_bot.run(), 1)
+                post.assert_called_once()
+                sleep.assert_not_called()
+                self.assertFalse(self.summary.exists())
+
+    @patch('sport_bot.time.sleep')
+    @patch('sport_bot.requests.post')
+    @patch('sport_bot.authenticate', return_value='example_token')
+    def test_credit_message_does_not_mask_signout_failure(self, auth, post, sleep):
+        post.return_value.status_code = 200
+        post.return_value.json.side_effect = [
+            {'success': True},
+            {'success': False, 'msg': sport_bot.ALREADY_CREDITED_MESSAGE},
+        ]
+        self.assertEqual(sport_bot.run(), 1)
+        self.assertEqual(post.call_count, 2)
+        self.assertFalse(self.summary.exists())
+
+    @patch('sport_bot.time.sleep')
+    @patch('sport_bot.requests.post', side_effect=requests.Timeout)
+    @patch('sport_bot.authenticate', return_value='example_token')
+    def test_write_timeout_is_not_retried(self, auth, post, sleep):
+        self.assertEqual(sport_bot.run(), 1)
+        post.assert_called_once()
+        sleep.assert_not_called()
+
+    @patch('sport_bot.requests.post')
+    def test_redirect_cannot_replay_a_write(self, post):
+        post.return_value.status_code = 307
+        result = sport_bot.sign_operation(sport_bot.SIGN_IN_URL, {}, 'example_token', '签到')
+        self.assertIs(result, sport_bot.SignResult.FAILED)
+        self.assertFalse(post.call_args.kwargs['allow_redirects'])
+        post.return_value.json.assert_not_called()
 
     def test_secret_redaction(self):
         record = logging.LogRecord('example', logging.INFO, '', 0, 'User=%s password=%s', ('example_student', 'example_password'), None)
@@ -181,7 +258,8 @@ class ExecutionTests(unittest.TestCase):
     def test_false_string_cannot_report_success(self, post):
         post.return_value.status_code = 200
         post.return_value.json.return_value = {'success': 'false', 'msg': 'Example rejected'}
-        self.assertFalse(sport_bot.sign_operation('https://example.invalid', {}, 'example_token', 'Example operation'))
+        result = sport_bot.sign_operation('https://example.invalid', {}, 'example_token', 'Example operation')
+        self.assertIs(result, sport_bot.SignResult.FAILED)
 
 
 if __name__ == '__main__':

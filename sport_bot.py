@@ -4,12 +4,23 @@ import os
 from pathlib import Path
 import smtplib
 from email.mime.text import MIMEText
+from enum import Enum, auto
 import time
 
 import requests
 
 from cas_auth import authenticate, AuthenticationError, InteractionRequired
 from token_auth import TokenExpired, parse_token, verify_token
+
+
+SIGN_IN_URL = "https://ipahw.xjtu.edu.cn/szjy-boot/api/v1/sportActa/signRun"
+ALREADY_CREDITED_MESSAGE = "你今天已经获得了锻炼积分，请明天继续"
+
+
+class SignResult(Enum):
+    SUCCESS = auto()
+    ALREADY_CREDITED = auto()
+    FAILED = auto()
 
 
 class Config:
@@ -57,20 +68,33 @@ def sign_operation(url, payload, token, operation_name):
             },
             json=payload,
             timeout=30,
+            allow_redirects=False,
         )
         logging.info("%s请求：HTTP %s", operation_name, response.status_code)
         response.raise_for_status()
+        if 300 <= response.status_code < 400:
+            logging.error("%s接口返回重定向，未再次提交。", operation_name)
+            return SignResult.FAILED
         data = response.json()
-        if isinstance(data, dict) and (data.get("success") is True or data.get("success") == "true"):
+        if not isinstance(data, dict):
+            logging.error("%s响应格式错误。", operation_name)
+            return SignResult.FAILED
+        if data.get("code") in (401, "401", 403, "403"):
+            logging.error("%s失败，平台拒绝授权。", operation_name)
+            return SignResult.FAILED
+        # Only the exact sign-in reply observed from the platform confirms credit.
+        if url == SIGN_IN_URL and response.status_code == 200 and data.get("msg") == ALREADY_CREDITED_MESSAGE:
+            return SignResult.ALREADY_CREDITED
+        if data.get("success") is True or data.get("success") == "true":
             logging.info("%s成功", operation_name)
-            return True
-        message = data.get("msg", "平台未返回成功状态") if isinstance(data, dict) else "响应格式错误"
+            return SignResult.SUCCESS
+        message = data.get("msg", "平台未返回成功状态")
         logging.error("%s失败：%s", operation_name, message)
     except requests.RequestException:
         logging.error("%s的网络请求失败；不会自动重试写入操作。", operation_name)
     except ValueError:
         logging.error("%s接口返回了非 JSON 数据。", operation_name)
-    return False
+    return SignResult.FAILED
 
 
 def send_email(content):
@@ -121,23 +145,27 @@ def obtain_token(*, headed=False):
     return token
 
 
+def append_summary(text):
+    path = os.getenv("GITHUB_STEP_SUMMARY")
+    if path:
+        try:
+            with open(path, "a", encoding="utf-8") as summary:
+                summary.write(text + "\n")
+        except OSError:
+            logging.warning("无法写入 Actions 任务摘要，请查看任务日志。")
+
+
 def report_interaction_required():
     """Explain a server-required human check without exposing auth responses."""
     notice = "学校要求本人重新完成安全验证（MFA/验证码）。完成官方网页登录后更新 SPORT_BROWSER_STATE，再运行 verify-login 验证续登。"
     if os.getenv("GITHUB_ACTIONS") == "true":
         print("::error title=学校需要本人重新认证::" + notice, flush=True)
-    summary_path = os.getenv("GITHUB_STEP_SUMMARY")
-    if summary_path:
-        try:
-            with open(summary_path, "a", encoding="utf-8") as summary:
-                summary.write(
-                    "\n## 学校需要本人重新认证\n\n"
-                    "本次在认证阶段停止，尚未提交签到或签退请求。\n\n"
-                    + notice + "\n\n"
-                    "已保存的会话和 token 都不能代替学校新要求的本人验证；重复重跑任务不能完成这一步。\n"
-                )
-        except OSError:
-            logging.warning("无法写入 Actions 任务摘要，请按认证日志完成本人验证。")
+    append_summary(
+        "\n## 学校需要本人重新认证\n\n"
+        "本次在认证阶段停止，尚未提交签到或签退请求。\n\n"
+        + notice + "\n\n"
+        "已保存的会话和 token 都不能代替学校新要求的本人验证。重复重跑任务不能完成这一步。"
+    )
 
 
 def run(*, auth_only=False, headed=False):
@@ -168,20 +196,28 @@ def run(*, auth_only=False, headed=False):
             if isinstance(filter_, RedactSecrets):
                 filter_.values.append(token)
     signed_in = sign_operation(
-        "https://ipahw.xjtu.edu.cn/szjy-boot/api/v1/sportActa/signRun",
+        SIGN_IN_URL,
         {"sportType": 2, "longitude": longitude, "latitude": latitude, "courseInfoId": "null"},
         token, "签到",
     )
-    if not signed_in:
+    if signed_in is SignResult.ALREADY_CREDITED:
+        notice = "平台已确认今天获得了锻炼积分。本次未新增签到，已跳过等待和签退。"
+        logging.info(notice)
+        append_summary(notice)
+        return 0
+    if signed_in is not SignResult.SUCCESS:
         if Config.SEND_EMAIL:
             send_email("签到失败，请查看 Actions 日志。")
         return 1
     logging.info("等待 31 分钟后签退。")
     time.sleep(31 * 60)
-    signed_out = sign_operation(
+    sign_out_result = sign_operation(
         "https://ipahw.xjtu.edu.cn/szjy-boot/api/v1/sportActa/signOutTrain",
         {"longitude": longitude, "latitude": latitude}, token, "签退",
     )
+    signed_out = sign_out_result is SignResult.SUCCESS
+    if signed_out:
+        append_summary("平台已返回签到成功和签退成功。")
     if Config.SEND_EMAIL:
         send_email("打卡成功" if signed_out else "签到成功但签退失败，请及时手动处理。")
     return 0 if signed_out else 1

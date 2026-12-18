@@ -1,5 +1,7 @@
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+
+import requests
 
 from cas_auth import AuthenticationError
 from token_auth import TokenExpired, VERIFY_URL, parse_token, verify_token
@@ -24,6 +26,56 @@ class TokenTests(unittest.TestCase):
         get.return_value.json.return_value = {'success': True, 'data': {'example': 'private'}}
         self.assertEqual(verify_token('example_token'), 'example_token')
         get.assert_called_once_with(VERIFY_URL, headers={'token': 'example_token'}, timeout=30)
+
+    @patch('token_auth.time.sleep')
+    @patch('token_auth.requests.get')
+    def test_transient_read_errors_recover_with_bounded_delays(self, get, sleep):
+        success = Mock(status_code=200)
+        success.json.return_value = {'success': True}
+        get.side_effect = [requests.ConnectionError(), requests.Timeout(), success]
+        self.assertEqual(verify_token('example_token'), 'example_token')
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(2), call(5)])
+
+    @patch('token_auth.time.sleep')
+    @patch('token_auth.requests.get')
+    @patch('sport_bot.authenticate')
+    @patch('sport_bot.sign_operation')
+    @patch.object(sport_bot.Config, 'TOKEN', 'example_token')
+    def test_service_outage_stops_before_login_and_writes(self, operation, browser, get, sleep):
+        get.side_effect = [Mock(status_code=code, headers={}) for code in (502, 503, 504)]
+        self.assertEqual(sport_bot.run(), 1)
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        browser.assert_not_called()
+        operation.assert_not_called()
+
+    @patch('token_auth.time.sleep')
+    @patch('token_auth.requests.get')
+    def test_non_transient_errors_and_retry_after_stop_immediately(self, get, sleep):
+        cases = [
+            requests.exceptions.SSLError('example_private_error'),
+            Mock(status_code=401), Mock(status_code=403), Mock(status_code=429),
+            Mock(status_code=503, headers={'Retry-After': '120'}),
+        ]
+        for result in cases:
+            with self.subTest(result=result):
+                get.reset_mock()
+                get.side_effect = [result]
+                with self.assertRaises(AuthenticationError) as error:
+                    verify_token('example_token')
+                self.assertNotIn('example_private_error', str(error.exception))
+                get.assert_called_once()
+                sleep.assert_not_called()
+
+    @patch('token_auth.time.sleep')
+    @patch('token_auth.requests.get')
+    def test_recovered_query_preserves_expiry_signal(self, get, sleep):
+        get.side_effect = [requests.Timeout(), Mock(status_code=401)]
+        with self.assertRaises(TokenExpired):
+            verify_token('example_token')
+        self.assertEqual(get.call_count, 2)
+        sleep.assert_called_once_with(2)
 
     @patch('token_auth.requests.get')
     def test_expiry_is_detected_inside_http_200(self, get):
